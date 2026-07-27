@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>二重振り子 カオス運動 物理 シミュレーター</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  input[type=range]{accent-color:#f59e0b;}
+  canvas{display:block;}
+</style>
+</head>
+<body class="bg-gray-900 text-gray-100 min-h-screen">
+<div class="max-w-2xl mx-auto px-4 py-8">
+  <h1 class="text-2xl font-bold text-amber-400 mb-1">二重振り子 カオス運動 シミュレーター</h1>
+  <p class="text-sm text-gray-400 mb-4">RK4法で数値積分。わずか1°の差が生む蝶効果を可視化</p>
+
+  <!-- Controls -->
+  <div class="bg-gray-800 rounded-xl p-4 mb-4 grid grid-cols-2 gap-3">
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">θ₁ (0〜180°): <span id="th1-v">120</span>°</label>
+      <input type="range" id="th1" min="0" max="180" value="120" class="w-full" aria-label="θ1初期角度">
+    </div>
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">θ₂ (0〜180°): <span id="th2-v">90</span>°</label>
+      <input type="range" id="th2" min="0" max="180" value="90" class="w-full" aria-label="θ2初期角度">
+    </div>
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">棒1の長さ比: <span id="l1-v">1.0</span></label>
+      <input type="range" id="l1" min="5" max="20" value="10" class="w-full" aria-label="棒1長さ">
+    </div>
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">棒2の長さ比: <span id="l2-v">1.0</span></label>
+      <input type="range" id="l2" min="5" max="20" value="10" class="w-full" aria-label="棒2長さ">
+    </div>
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">質量1比: <span id="m1-v">1.0</span></label>
+      <input type="range" id="m1" min="5" max="30" value="10" class="w-full" aria-label="質量1">
+    </div>
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">質量2比: <span id="m2-v">1.0</span></label>
+      <input type="range" id="m2" min="5" max="30" value="10" class="w-full" aria-label="質量2">
+    </div>
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">速度倍率: <span id="spd-v">1.0</span>×</label>
+      <input type="range" id="spd" min="1" max="10" value="3" class="w-full" aria-label="アニメーション速度">
+    </div>
+    <div class="flex items-end gap-2">
+      <button id="btn-start" onclick="resetSim()" class="flex-1 py-2 bg-amber-600 hover:bg-amber-500 rounded-lg text-sm font-medium transition-colors">リセット</button>
+      <button id="btn-pause" onclick="togglePause()" class="flex-1 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg text-sm transition-colors">一時停止</button>
+    </div>
+  </div>
+
+  <!-- Main canvas -->
+  <canvas id="canvas" width="480" height="320" class="w-full rounded-xl border border-gray-700 bg-gray-950 mb-3" aria-label="二重振り子アニメーションキャンバス"></canvas>
+
+  <!-- Energy graph -->
+  <div class="bg-gray-800 rounded-xl p-3">
+    <p class="text-xs text-gray-400 mb-1">エネルギーグラフ（青=運動E, 緑=位置E, 白=合計E）</p>
+    <canvas id="egraph" width="480" height="80" class="w-full rounded-lg bg-gray-950" aria-label="エネルギーグラフ"></canvas>
+  </div>
+
+  <!-- Legend -->
+  <div class="flex gap-4 mt-3 text-xs text-gray-400">
+    <span><span style="color:#f59e0b">■</span> 振り子A</span>
+    <span><span style="color:#60a5fa">■</span> 振り子B（θ₁+1°）</span>
+    <span class="text-gray-500">軌跡: 直近500点グラデーション</span>
+  </div>
+</div>
+
+<script>
+const G=9.81;
+const sliders=['th1','th2','l1','l2','m1','m2','spd'];
+sliders.forEach(id=>{
+  const el=document.getElementById(id);
+  const val=document.getElementById(id+'-v');
+  el.oninput=()=>{
+    if(id==='th1'||id==='th2') val.textContent=el.value;
+    else if(id==='spd') val.textContent=(el.value/3).toFixed(1);
+    else val.textContent=(el.value/10).toFixed(1);
+  };
+});
+
+let state={};
+let trailA=[],trailB=[];
+let energyHistory=[];
+const TRAIL_MAX=500;
+const ENERGY_MAX=200;
+let animId=null;
+let paused=false;
+let lastTime=null;
+
+function getParams(){
+  return{
+    th1:parseFloat(document.getElementById('th1').value)*Math.PI/180,
+    th2:parseFloat(document.getElementById('th2').value)*Math.PI/180,
+    L1:parseFloat(document.getElementById('l1').value)/10,
+    L2:parseFloat(document.getElementById('l2').value)/10,
+    m1:parseFloat(document.getElementById('m1').value)/10,
+    m2:parseFloat(document.getElementById('m2').value)/10,
+    spd:parseFloat(document.getElementById('spd').value)/3,
+  };
+}
+
+// RK4 for double pendulum
+// State: [th1, w1, th2, w2]
+function deriv(s,p){
+  const [th1,w1,th2,w2]=s;
+  const{L1,L2,m1,m2}=p;
+  const dth=th1-th2;
+  const denom1=(m1+m2)*L1-m2*L1*Math.cos(dth)*Math.cos(dth);
+  const denom2=(L2/L1)*denom1;
+  const dw1=(m2*L1*w1*w1*Math.sin(dth)*Math.cos(dth)+m2*G*Math.sin(th2)*Math.cos(dth)+m2*L2*w2*w2*Math.sin(dth)-(m1+m2)*G*Math.sin(th1))/denom1;
+  const dw2=(-(m1+m2)*L1*w1*w1*Math.sin(dth)*Math.cos(dth)-(m1+m2)*G*Math.sin(th1)*Math.cos(dth)-(m1+m2)*L1*dw1*Math.cos(dth)+(m1+m2)*G*Math.sin(th2))/denom2;
+  return[w1,dw1,w2,dw2];
+}
+
+function rk4Step(s,p,dt){
+  const k1=deriv(s,p);
+  const s2=s.map((v,i)=>v+k1[i]*dt/2);
+  const k2=deriv(s2,p);
+  const s3=s.map((v,i)=>v+k2[i]*dt/2);
+  const k3=deriv(s3,p);
+  const s4=s.map((v,i)=>v+k3[i]*dt);
+  const k4=deriv(s4,p);
+  return s.map((v,i)=>v+(k1[i]+2*k2[i]+2*k3[i]+k4[i])*dt/6);
+}
+
+function calcEnergy(s,p){
+  const[th1,,th2,w2]=s;
+  const{L1,L2,m1,m2}=p;
+  const [,w1]=s;
+  const x1=L1*Math.sin(th1),y1=-L1*Math.cos(th1);
+  const x2=x1+L2*Math.sin(th2),y2=y1-L2*Math.cos(th2);
+  const v1x=L1*w1*Math.cos(th1),v1y=L1*w1*Math.sin(th1);
+  const v2x=v1x+L2*w2*Math.cos(th2),v2y=v1y+L2*w2*Math.sin(th2);
+  const ke=0.5*m1*(v1x*v1x+v1y*v1y)+0.5*m2*(v2x*v2x+v2y*v2y);
+  const pe=-G*(m1*(-L1*Math.cos(th1))+m2*(-L1*Math.cos(th1)-L2*Math.cos(th2)));
+  return{ke,pe,total:ke+pe};
+}
+
+function resetSim(){
+  const p=getParams();
+  state={
+    a:[p.th1,0,p.th2,0],
+    b:[p.th1+Math.PI/180,0,p.th2,0],
+    p
+  };
+  trailA=[];trailB=[];energyHistory=[];
+  paused=false;
+  document.getElementById('btn-pause').textContent='一時停止';
+  lastTime=null;
+  if(animId)cancelAnimationFrame(animId);
+  animId=requestAnimationFrame(loop);
+}
+
+function togglePause(){
+  paused=!paused;
+  document.getElementById('btn-pause').textContent=paused?'再開':'一時停止';
+  if(!paused){lastTime=null;animId=requestAnimationFrame(loop);}
+}
+
+function getPos(s,p){
+  const ox=240,oy=140;
+  const scale=90;
+  const x1=ox+s[0]*Math.sin(s[0])*scale,y1=oy+p.L1*Math.cos(s[0])*scale;
+  // proper:
+  const px1=ox+p.L1*Math.sin(s[0])*scale;
+  const py1=oy+p.L1*(-Math.cos(s[0]))*scale;
+  const px2=px1+p.L2*Math.sin(s[2])*scale;
+  const py2=py1+p.L2*(-Math.cos(s[2]))*scale;
+  return{px1,py1,px2,py2};
+}
+
+function loop(ts){
+  if(paused)return;
+  if(!lastTime)lastTime=ts;
+  const dt=Math.min((ts-lastTime)/1000,0.05)*state.p.spd;
+  lastTime=ts;
+
+  const STEPS=Math.ceil(dt/0.01);
+  const subdt=dt/STEPS;
+  for(let i=0;i<STEPS;i++){
+    state.a=rk4Step(state.a,state.p,subdt);
+    state.b=rk4Step(state.b,state.p,subdt);
+  }
+
+  const posA=getPos(state.a,state.p);
+  const posB=getPos(state.b,state.p);
+  trailA.push({x:posA.px2,y:posA.py2});
+  trailB.push({x:posB.px2,y:posB.py2});
+  if(trailA.length>TRAIL_MAX)trailA.shift();
+  if(trailB.length>TRAIL_MAX)trailB.shift();
+
+  const en=calcEnergy(state.a,state.p);
+  energyHistory.push(en);
+  if(energyHistory.length>ENERGY_MAX)energyHistory.shift();
+
+  render(posA,posB);
+  renderEnergy();
+  animId=requestAnimationFrame(loop);
+}
+
+function render(posA,posB){
+  const canvas=document.getElementById('canvas');
+  const ctx=canvas.getContext('2d');
+  const W=480,H=320;
+  const ox=240,oy=140;
+
+  ctx.fillStyle='rgba(3,7,18,0.3)';
+  ctx.fillRect(0,0,W,H);
+
+  // Draw trails
+  function drawTrail(trail,color){
+    const n=trail.length;
+    for(let i=1;i<n;i++){
+      const alpha=(i/n)*0.9;
+      ctx.strokeStyle=color.replace('1)',alpha+')');
+      ctx.lineWidth=1;
+      ctx.beginPath();
+      ctx.moveTo(trail[i-1].x,trail[i-1].y);
+      ctx.lineTo(trail[i].x,trail[i].y);
+      ctx.stroke();
+    }
+  }
+  drawTrail(trailA,'rgba(245,158,11,1)');
+  drawTrail(trailB,'rgba(96,165,250,1)');
+
+  // Draw pendulum A
+  function drawPend(pos,color){
+    ctx.strokeStyle=color;ctx.lineWidth=2;
+    ctx.beginPath();ctx.moveTo(ox,oy);ctx.lineTo(pos.px1,pos.py1);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(pos.px1,pos.py1);ctx.lineTo(pos.px2,pos.py2);ctx.stroke();
+    ctx.fillStyle=color;
+    ctx.beginPath();ctx.arc(pos.px1,pos.py1,6,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.arc(pos.px2,pos.py2,8,0,Math.PI*2);ctx.fill();
+  }
+  drawPend(posA,'#f59e0b');
+  drawPend(posB,'#60a5fa');
+
+  // Pivot
+  ctx.fillStyle='#e5e7eb';
+  ctx.beginPath();ctx.arc(ox,oy,5,0,Math.PI*2);ctx.fill();
+}
+
+function renderEnergy(){
+  const canvas=document.getElementById('egraph');
+  const ctx=canvas.getContext('2d');
+  const W=480,H=80;
+  ctx.fillStyle='#030712';ctx.fillRect(0,0,W,H);
+  if(energyHistory.length<2)return;
+
+  const totals=energyHistory.map(e=>e.total);
+  const allVals=[...energyHistory.map(e=>e.ke),...energyHistory.map(e=>e.pe),...totals];
+  const minV=Math.min(...allVals),maxV=Math.max(...allVals);
+  const rng=maxV-minV||1;
+
+  function drawLine(vals,color){
+    ctx.strokeStyle=color;ctx.lineWidth=1;ctx.beginPath();
+    vals.forEach((v,i)=>{
+      const x=i/(ENERGY_MAX-1)*W;
+      const y=H-(v-minV)/rng*(H-4)-2;
+      i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+    });
+    ctx.stroke();
+  }
+  drawLine(energyHistory.map(e=>e.ke),'#60a5fa');
+  drawLine(energyHistory.map(e=>e.pe),'#34d399');
+  drawLine(totals,'rgba(255,255,255,0.8)');
+}
+
+resetSim();
+</script>
+</body>
+</html>
